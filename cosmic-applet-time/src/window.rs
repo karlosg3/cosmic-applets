@@ -9,7 +9,7 @@ use cosmic::{
     iced::stream,
     iced::widget::Column,
     iced::{
-        Alignment, Length, Rectangle, Subscription,
+        Alignment, Length, Limits, Rectangle, Subscription,
         futures::{SinkExt, StreamExt, channel::mpsc},
         platform_specific::shell::wayland::commands::popup::{destroy_popup, get_popup},
         widget::{column, row, rule},
@@ -757,9 +757,26 @@ impl cosmic::Application for Window {
         ]
         .padding([8, 0]);
 
+        let panel_izq = container(text::body("Nothing playing"))
+            .width(Length::Fill)
+            .padding(space_s);
+
+        let hub = row![
+            panel_izq,
+            divider::vertical::default(),
+            container(content_list).width(Length::Fill),
+        ];
+
         self.core
             .applet
-            .popup_container(container(content_list))
+            .popup_container(hub)
+            .limits(
+                Limits::NONE
+                    .min_height(1.)
+                    .min_width(720.)
+                    .max_width(720.)
+                    .max_height(1000.)
+            )
             .into()
     }
 
