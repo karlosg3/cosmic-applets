@@ -1228,18 +1228,22 @@ name = "cosmic-applet-time"
 version = "1.11.0"
 dependencies = [
  "cosmic-applets-config",
+ "futures",
  "i18n-embed",
  "i18n-embed-fl",
  "icu",
  "jiff",
  "libcosmic",
  "logind-zbus",
+ "mpris2-zbus",
  "rust-embed",
  "timedate-zbus",
  "tokio",
  "tracing",
  "tracing-log",
  "tracing-subscriber",
+ "url",
+ "urlencoding",
  "zbus",
 ]
 

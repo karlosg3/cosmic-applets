@@ -514,6 +514,7 @@ impl cosmic::Application for Window {
                 }
                 Message::ConfigChanged(u.config)
             }),
+            self.hub.subscription().map(Message::Hub),
         ])
     }
 

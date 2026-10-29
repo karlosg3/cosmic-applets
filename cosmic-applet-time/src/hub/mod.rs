@@ -1,23 +1,32 @@
-use cosmic::{Element, widget::{container, text}, iced::Length};
+use cosmic::{Element, iced::{Length, Subscription}, widget::{container, text}};
+
+mod media;
+mod mpris;
 
 #[derive(Debug, Clone)]
 pub enum Message {
-
+    Media(media::Message),
 }
 
 #[derive(Default)]
 pub struct Hub {
-
+    media: media::Media,
 }
 
 impl Hub {
     pub fn update(&mut self, message: Message) {
-        match message {}
+        match message {
+            Message::Media(msg) => self.media.update(msg),
+        }
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        container(text::body("Nothing playing"))
+        container(self.media.view().map(Message::Media))
             .width(Length::Fill)
             .into()
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        self.media.subscription().map(Message::Media)
     }
 }
