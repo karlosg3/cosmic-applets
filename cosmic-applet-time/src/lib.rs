@@ -6,6 +6,7 @@ pub use cosmic_applets_config::time as config;
 mod localize;
 mod time;
 mod window;
+mod hub;
 
 use window::Window;
 

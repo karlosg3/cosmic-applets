@@ -91,6 +91,7 @@ pub struct Window {
     config: TimeAppletConfig,
     show_seconds_tx: watch::Sender<bool>,
     locale: Locale,
+    hub: crate::hub::Hub,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +108,7 @@ pub enum Message {
     ConfigChanged(TimeAppletConfig),
     TimezoneUpdate(String),
     Surface(surface::Action<Message>),
+    Hub(crate::hub::Message),
 }
 
 impl Window {
@@ -343,6 +345,7 @@ impl cosmic::Application for Window {
                 config: TimeAppletConfig::default(),
                 show_seconds_tx,
                 locale,
+                hub: crate::hub::Hub::default(),
             },
             Task::none(),
         )
@@ -675,6 +678,10 @@ impl cosmic::Application for Window {
             Message::Surface(a) => {
                 return cosmic::task::message(cosmic::Action::Surface(a));
             }
+            Message::Hub(msg) => {
+                self.hub.update(msg);
+                Task::none()
+            }
         }
     }
 
@@ -757,9 +764,7 @@ impl cosmic::Application for Window {
         ]
         .padding([8, 0]);
 
-        let panel_izq = container(text::body("Nothing playing"))
-            .width(Length::Fill)
-            .padding(space_s);
+        let panel_izq = self.hub.view().map(Message::Hub);
 
         let hub = row![
             panel_izq,
