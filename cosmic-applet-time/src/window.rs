@@ -679,10 +679,11 @@ impl cosmic::Application for Window {
             Message::Surface(a) => {
                 return cosmic::task::message(cosmic::Action::Surface(a));
             }
-            Message::Hub(msg) => {
-                self.hub.update(msg);
-                Task::none()
-            }
+            Message::Hub(msg) => self
+                .hub
+                .update(msg)
+                .map(Message::Hub)
+                .map(cosmic::Action::App),
         }
     }
 

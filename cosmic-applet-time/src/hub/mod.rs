@@ -1,4 +1,4 @@
-use cosmic::{Element, iced::{Length, Subscription}, widget::{container, text}};
+use cosmic::{Element, Task, iced::{Length, Subscription}, widget::{container, text}};
 
 mod media;
 mod mpris;
@@ -14,9 +14,9 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub fn update(&mut self, message: Message) {
+    pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Media(msg) => self.media.update(msg),
+            Message::Media(msg) => self.media.update(msg).map(Message::Media),
         }
     }
 
