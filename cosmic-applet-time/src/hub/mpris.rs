@@ -23,6 +23,7 @@ use zbus::{
 pub struct PlayerStatus {
     pub player: Player,
     pub icon: Option<PathBuf>,
+    pub art_url: Option<String>,
     pub title: Option<Cow<'static, str>>,
     pub artists: Option<Vec<Cow<'static, str>>>,
     pub status: PlaybackStatus,
@@ -48,6 +49,7 @@ impl PlayerStatus {
         let artists = metadata
             .artists()
             .map(|a| a.into_iter().map(Cow::from).collect::<Vec<_>>());
+        let art_url = metadata.art_url();
         let icon = metadata
             .art_url()
             .and_then(|u| url::Url::parse(&u).ok())
@@ -76,6 +78,7 @@ impl PlayerStatus {
             can_go_previous: can_go_previous.unwrap_or_default(),
             can_go_next: can_go_next.unwrap_or_default(),
             player,
+            art_url,
         })
     }
 }

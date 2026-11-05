@@ -1,4 +1,8 @@
-use cosmic::{Element, Task, iced::{Length, Subscription}, widget::{container, text}};
+use cosmic::{
+    Element, Task,
+    iced::{Alignment, Length, Subscription},
+    widget::{container, text},
+};
 
 mod media;
 mod mpris;
@@ -23,6 +27,9 @@ impl Hub {
     pub fn view(&self) -> Element<'_, Message> {
         container(self.media.view().map(Message::Media))
             .width(Length::Fill)
+            .padding(20)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Start)
             .into()
     }
 

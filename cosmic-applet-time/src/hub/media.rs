@@ -1,5 +1,5 @@
 use cosmic::{
-    Element, Task, iced::Subscription, widget::{button, column, icon, row, text}
+    Element, Task, iced::{Alignment, ContentFit, Subscription}, widget::{button, column, icon, image, row, text},
 };
 use mpris2_zbus::player::PlaybackStatus;
 
@@ -10,17 +10,37 @@ pub enum Message {
     Mpris(MprisUpdate),
     Request(MprisRequest),
     RequestDone,
+    ArtLoaded(String, Option<Vec<u8>>),
 }
 
 #[derive(Default)]
 pub struct Media {
     status: Option<PlayerStatus>,
+    art: Option<(String, image::Handle)>,
 }
 
 impl Media {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Mpris(MprisUpdate::Player(p)) => self.status = Some(p),
+            Message::Mpris(MprisUpdate::Player(p)) => {
+                let have = self.art.as_ref().map(|(url, _)| url);
+                let task = match &p.art_url {
+                    Some(url) if Some(url) != have => {
+                        let url = url.clone();
+                        Task::future(async move {
+                            let bytes = Self::load_art(url.clone()).await;
+                            Message::ArtLoaded(url, bytes)
+                        })
+                    }
+                    Some(_) => Task::none(),
+                    None => {
+                        self.art = None;
+                        Task::none()
+                    }
+                };
+                self.status = Some(p);
+                return task;
+            },
             Message::Mpris(MprisUpdate::Setup | MprisUpdate::Finished) => self.status = None,
             Message::Request(req) => {
                 let Some(status) = &self.status else {
@@ -42,6 +62,13 @@ impl Media {
                 });
             }
             Message::RequestDone  => {}
+            Message::ArtLoaded(url, bytes) => {
+                let is_current = self.status.as_ref()
+                    .and_then(|s| s.art_url.as_deref()) == Some(url.as_str());
+                if let (true, Some(bytes)) = (is_current, bytes) {
+                    self.art = Some((url, image::Handle::from_bytes(bytes)));
+                }
+            }
         }
         Task::none()
     }
@@ -83,12 +110,38 @@ impl Media {
         ]
         .spacing(8);
 
-        column![
-            text::heading(title),
-            text::body(artists),
-            controls,
+        let cover: Element<'_, Message> = match &self.art {
+            Some((_, handle)) => image(handle.clone())
+                .width(96)
+                .height(96)
+                .content_fit(ContentFit::Cover)
+                .border_radius([8.0;4])
+                .into(),
+            None => icon::from_name("audio-x-generic-symbolic").size(96).into(),
+        };
+
+        row![
+            cover,
+            column![
+                text::heading(title),
+                text::body(artists),
+                controls,
+            ]
+            .spacing(4),
         ]
-        .spacing(4)
+        .align_y(Alignment::Center)
+        .spacing(12)
         .into()
+    }
+
+    pub async fn load_art(url: String) -> Option<Vec<u8>> {
+        if let Some(path) = url.strip_prefix("file://") {
+            tokio::fs::read(path).await.ok()
+        } else if url.starts_with("http") {
+            let resp = reqwest::get(&url).await.ok()?;
+            resp.bytes().await.ok().map(|b| b.to_vec())
+        } else {
+            None
+        }
     }
 }
