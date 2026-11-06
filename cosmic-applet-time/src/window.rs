@@ -771,7 +771,7 @@ impl cosmic::Application for Window {
         let hub = row![
             panel_izq,
             divider::vertical::default(),
-            container(content_list).width(Length::Fill),
+            container(content_list).width(Length::Fixed(360.0)),
         ];
 
         self.core

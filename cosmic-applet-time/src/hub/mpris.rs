@@ -4,37 +4,59 @@
 use std::{borrow::Cow, fmt::Debug, hash::Hash, path::PathBuf};
 
 use cosmic::{
-    iced::futures::{self, SinkExt, StreamExt, future::OptionFuture},
+    iced::futures::{self, SinkExt, StreamExt},
     iced::{self, Subscription, stream},
 };
+use jiff::SignedDuration;
 use mpris2_zbus::{
     enumerator,
     media_player::MediaPlayer,
-    player::{PlaybackStatus, Player},
+    player::{LoopStatus, PlaybackStatus, Player},
+    track::TrackId,
 };
 use tokio::join;
 use urlencoding::decode;
 use zbus::{
     Connection,
     names::{BusName, OwnedBusName},
+    zvariant::Value,
 };
 
 #[derive(Clone, Debug)]
 pub struct PlayerStatus {
+    pub bus_name: OwnedBusName,
     pub player: Player,
+    pub media_player: MediaPlayer,
+    pub identity: Option<String>,
+    pub desktop_entry: Option<String>,
+    pub can_raise: bool,
     pub icon: Option<PathBuf>,
     pub art_url: Option<String>,
+    pub track_id: Option<TrackId>,
     pub title: Option<Cow<'static, str>>,
     pub artists: Option<Vec<Cow<'static, str>>>,
     pub status: PlaybackStatus,
+    pub can_control: bool,
     pub can_pause: bool,
     pub can_play: bool,
     pub can_go_previous: bool,
     pub can_go_next: bool,
+    pub can_seek: bool,
+    pub shuffle: Option<bool>,
+    pub loop_status: Option<LoopStatus>,
+    pub volume: Option<f64>,
+    pub rate: Option<f64>,
+    pub min_rate: Option<f64>,
+    pub max_rate: Option<f64>,
+    pub length: Option<SignedDuration>,
 }
 
 impl PlayerStatus {
-    async fn new(player: Player) -> Option<Self> {
+    async fn new(mpris_player: &MprisPlayer) -> Option<Self> {
+        let player = mpris_player.player.clone();
+        let media_player = mpris_player.media_player.clone();
+        let bus_name = OwnedBusName::from(player.inner().destination().clone());
+
         let metadata = player.metadata().await.ok()?;
         let pathname = metadata.url().unwrap_or_default();
         let pathbuf = PathBuf::from(pathname);
@@ -49,6 +71,10 @@ impl PlayerStatus {
         let artists = metadata
             .artists()
             .map(|a| a.into_iter().map(Cow::from).collect::<Vec<_>>());
+        let length = metadata.length();
+        let track_id = metadata
+            .track_id()
+            .and_then(|path| TrackId::try_from(Value::from(path)).ok());
         let art_url = metadata.art_url();
         let icon = metadata
             .art_url()
@@ -61,24 +87,68 @@ impl PlayerStatus {
                 }
             });
 
-        let (playback_status, can_pause, can_play, can_go_previous, can_go_next) = join!(
+        let (
+            identity,
+            desktop_entry,
+            can_raise,
+            playback_status,
+            can_control,
+            can_pause,
+            can_play,
+            can_go_previous,
+            can_go_next,
+            can_seek,
+            shuffle,
+            loop_status,
+            volume,
+            rate,
+            min_rate,
+            max_rate,
+        ) = join!(
+            media_player.identity(),
+            media_player.desktop_entry(),
+            media_player.can_raise(),
             player.playback_status(),
+            player.can_control(),
             player.can_pause(),
             player.can_play(),
             player.can_go_previous(),
-            player.can_go_next()
+            player.can_go_next(),
+            player.can_seek(),
+            player.shuffle(),
+            player.loop_status(),
+            player.volume(),
+            player.rate(),
+            player.minimum_rate(),
+            player.maximum_rate(),
         );
+
         Some(Self {
+            bus_name,
+            player,
+            media_player,
+            identity: identity.ok().filter(|s| !s.is_empty()),
+            desktop_entry: desktop_entry.ok().filter(|s| !s.is_empty()),
+            can_raise: can_raise.unwrap_or_default(),
             icon,
+            art_url,
+            track_id,
             title,
             artists,
             status: playback_status.unwrap_or(PlaybackStatus::Stopped),
+            can_control: can_control.unwrap_or_default(),
             can_pause: can_pause.unwrap_or_default(),
             can_play: can_play.unwrap_or_default(),
             can_go_previous: can_go_previous.unwrap_or_default(),
             can_go_next: can_go_next.unwrap_or_default(),
-            player,
-            art_url,
+            can_seek: can_seek.unwrap_or_default(),
+            shuffle: shuffle.ok().flatten(),
+            loop_status: loop_status.ok().flatten(),
+            volume: volume.ok(),
+            rate: rate.ok().flatten(),
+            min_rate: min_rate.ok().flatten(),
+            max_rate: max_rate.ok().flatten(),
+            length,
         })
     }
 }
@@ -98,14 +168,19 @@ pub fn mpris_subscription<I: 'static + Hash + Copy + Send + Sync + Debug>(
 #[derive(Clone, Debug)]
 struct MprisPlayer {
     player: Player,
-    #[allow(dead_code)]
     media_player: MediaPlayer,
 }
 
 impl MprisPlayer {
     async fn new(conn: &Connection, name: OwnedBusName) -> mpris2_zbus::error::Result<Self> {
+        let player = mpris2_zbus::bindings::player::PlayerProxy::builder(conn)
+            .destination(name.clone())?
+            .uncached_properties(&["Position"])
+            .build()
+            .await
+            .map(Player::from)?;
         Ok(Self {
-            player: Player::new(conn, name.clone()).await?,
+            player,
             media_player: MediaPlayer::new(conn, name).await?,
         })
     }
@@ -118,7 +193,10 @@ impl MprisPlayer {
 #[derive(Clone, Debug)]
 pub enum MprisUpdate {
     Setup,
-    Player(PlayerStatus),
+    Players {
+        list: Vec<PlayerStatus>,
+        active: Option<OwnedBusName>,
+    },
     Finished,
 }
 
@@ -128,6 +206,11 @@ pub enum MprisRequest {
     Pause,
     Next,
     Previous,
+    SetPosition(SignedDuration),
+    SetShuffle(bool),
+    SetLoopStatus(LoopStatus),
+    SetVolume(f64),
+    SetRate(f64),
     Raise,
 }
 
@@ -136,10 +219,7 @@ struct State {
     enumerator_stream:
         Box<dyn futures::Stream<Item = zbus::Result<enumerator::Event>> + Unpin + Send>,
     players: Vec<MprisPlayer>,
-    active_player: Option<MprisPlayer>,
-    active_player_metadata_stream: Option<Box<dyn futures::Stream<Item = ()> + Unpin + Send>>,
-    any_player_state_stream:
-        futures::stream::SelectAll<zbus::proxy::PropertyStream<'static, String>>,
+    player_streams: futures::stream::SelectAll<Box<dyn futures::Stream<Item = ()> + Unpin + Send>>,
 }
 
 fn filter_firefox_players(players: &mut Vec<MprisPlayer>) {
@@ -172,19 +252,16 @@ impl State {
         }
         filter_firefox_players(&mut players);
 
-        // pre-sort by path so that the same player is always selected
+        // pre-sort by path so that the player list order stays consistent
         players.sort_unstable_by(|a, b| a.name().cmp(b.name()));
 
         let mut state = Self {
             conn,
             enumerator_stream: Box::new(enumerator_stream),
             players,
-            active_player: None,
-            active_player_metadata_stream: None,
-            any_player_state_stream: futures::stream::select_all([]),
+            player_streams: futures::stream::select_all([]),
         };
-        state.update_active_player().await;
-        state.update_any_player_state_stream().await;
+        state.update_player_streams().await;
         Ok(state)
     }
 
@@ -199,46 +276,60 @@ impl State {
         self.players.push(player);
         filter_firefox_players(&mut self.players);
         self.players.sort_by(|a, b| a.name().cmp(b.name()));
-        self.update_any_player_state_stream().await;
+        self.update_player_streams().await;
     }
 
     async fn remove_player(&mut self, name: OwnedBusName) {
         if let Some(idx) = self.players.iter().position(|p| p.name() == &name) {
             self.players.remove(idx);
         }
-        self.update_any_player_state_stream().await;
+        self.update_player_streams().await;
     }
 
-    async fn update_active_player(&mut self) {
-        let new_active_player = find_active(&self.players).await;
-        if self.active_player.as_ref().map(|p| p.name()) != new_active_player.map(|p| p.name()) {
-            self.active_player = new_active_player.cloned();
-            if let Some(player) = new_active_player {
-                let controls_changed = futures::stream::select_all([
-                    player.player.receive_can_pause_changed().await,
-                    player.player.receive_can_play_changed().await,
-                    player.player.receive_can_go_previous_changed().await,
-                    player.player.receive_can_go_next_changed().await,
-                ]);
-                let metadata_changed = player.player.receive_metadata_changed().await;
-                let stream = futures::stream::select(
-                    controls_changed.map(|_| ()),
-                    metadata_changed.map(|_| ()),
-                );
-                self.active_player_metadata_stream = Some(Box::new(stream));
-            } else {
-                self.active_player_metadata_stream = None;
+    async fn update_player_streams(&mut self) {
+        let mut listeners: Vec<Box<dyn futures::Stream<Item = ()> + Unpin + Send>> = Vec::new();
+        for p in &self.players {
+            let controls_changed = futures::stream::select_all([
+                p.player.receive_can_pause_changed().await,
+                p.player.receive_can_play_changed().await,
+                p.player.receive_can_go_previous_changed().await,
+                p.player.receive_can_go_next_changed().await,
+                p.player.receive_can_seek_changed().await,
+                p.player.receive_shuffle_changed().await,
+            ]);
+            let strings_changed = futures::stream::select_all([
+                p.player.receive_playback_status_changed().await,
+                p.player.receive_loop_status_changed().await,
+            ]);
+            let floats_changed = futures::stream::select_all([
+                p.player.receive_volume_changed().await,
+                p.player.receive_rate_changed().await,
+            ]);
+            let metadata_changed = p.player.receive_metadata_changed().await;
+
+            listeners.push(Box::new(controls_changed.map(|_| ())));
+            listeners.push(Box::new(strings_changed.map(|_| ())));
+            listeners.push(Box::new(floats_changed.map(|_| ())));
+            listeners.push(Box::new(metadata_changed.map(|_| ())));
+            if let Ok(seeked) = p.player.receive_seeked().await {
+                listeners.push(Box::new(seeked.map(|_| ())));
             }
         }
+        self.player_streams = futures::stream::select_all(listeners);
     }
+}
 
-    async fn update_any_player_state_stream(&mut self) {
-        let mut listeners = Vec::with_capacity(self.players.len());
-        for p in &self.players {
-            listeners.push(p.player.receive_playback_status_changed().await);
+async fn collect_statuses(players: &[MprisPlayer]) -> (Vec<PlayerStatus>, Option<OwnedBusName>) {
+    let active = find_active(players)
+        .await
+        .map(|p| OwnedBusName::from(p.name().clone()));
+    let mut list = Vec::with_capacity(players.len());
+    for p in players {
+        if let Some(status) = PlayerStatus::new(p).await {
+            list.push(status);
         }
-        self.any_player_state_stream = futures::stream::select_all(listeners);
     }
+    (list, active)
 }
 
 async fn run(output: &mut futures::channel::mpsc::Sender<MprisUpdate>) {
@@ -251,25 +342,14 @@ async fn run(output: &mut futures::channel::mpsc::Sender<MprisUpdate>) {
     };
 
     loop {
-        if let Some(player) = &state.active_player {
-            if let Some(player_status) = PlayerStatus::new(player.player.clone()).await {
-                _ = output.send(MprisUpdate::Player(player_status)).await;
-            } else {
-                tracing::error!("Failed to get player status.");
-            }
-        } else {
+        let (list, active) = collect_statuses(&state.players).await;
+        if list.is_empty() {
             let _ = output.send(MprisUpdate::Setup).await;
+        } else {
+            let _ = output.send(MprisUpdate::Players { list, active }).await;
         }
 
-        let metadata_changed_next = OptionFuture::from(
-            state
-                .active_player_metadata_stream
-                .as_mut()
-                .map(|s| s.next()),
-        );
         tokio::select! {
-            _ = metadata_changed_next, if state.active_player.is_some() => {
-            },
             event = state.enumerator_stream.next() => {
                 match event {
                     Some(Ok(enumerator::Event::Add(name))) => state.add_player(name).await,
@@ -280,11 +360,8 @@ async fn run(output: &mut futures::channel::mpsc::Sender<MprisUpdate>) {
                     }
                     None => {}
                 }
-                state.update_active_player().await;
             }
-            _ = state.any_player_state_stream.next(), if !state.players.is_empty() => {
-                state.update_active_player().await;
-            },
+            _ = state.player_streams.next(), if !state.players.is_empty() => {},
         }
     }
 }
