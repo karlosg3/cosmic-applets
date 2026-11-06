@@ -1238,8 +1238,12 @@ dependencies = [
 name = "cosmic-applet-time"
 version = "1.11.0"
 dependencies = [
+ "anyhow",
  "cosmic-applets-config",
+ "cosmic-notifications-config",
+ "cosmic-notifications-util",
  "futures",
+ "futures-util",
  "i18n-embed",
  "i18n-embed-fl",
  "icu",
