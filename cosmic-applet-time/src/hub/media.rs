@@ -442,9 +442,10 @@ impl Media {
 
         let cover: Element<'_, Message> = match &self.art {
             Some((_, handle)) => image(handle.clone())
-                .width(112)
                 .height(112)
-                .content_fit(ContentFit::Fill)
+                .width(Length::Shrink)
+                .content_fit(ContentFit::Contain)
+                .expand(true)
                 .border_radius([8.0; 4])
                 .into(),
             None => icon::from_name("audio-x-generic-symbolic").size(112).into(),
