@@ -1253,6 +1253,8 @@ dependencies = [
  "mpris2-zbus",
  "reqwest",
  "rust-embed",
+ "serde",
+ "serde_json",
  "timedate-zbus",
  "tokio",
  "tracing",

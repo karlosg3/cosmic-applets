@@ -10,7 +10,10 @@ use jiff::SignedDuration;
 use mpris2_zbus::player::{LoopStatus, PlaybackStatus};
 use zbus::names::OwnedBusName;
 
-use super::mpris::{self, MprisRequest, MprisUpdate, PlayerStatus};
+use super::{
+    bt_audio::{self, BtHeadsetProfile},
+    mpris::{self, MprisRequest, MprisUpdate, PlayerStatus},
+};
 
 const RATES: [f64; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
 
@@ -28,6 +31,8 @@ pub enum Message {
     CycleRate,
     PrevPlayer,
     NextPlayer,
+    BtProfileUpdated(Option<BtHeadsetProfile>),
+    SetBtProfile(String),
 }
 
 #[derive(Default)]
@@ -37,6 +42,7 @@ pub struct Media {
     art: Option<(String, image::Handle)>,
     position: Option<SignedDuration>,
     last_nonzero_volume: Option<f64>,
+    bt_profile: Option<BtHeadsetProfile>,
 }
 
 fn fmt_time(d: SignedDuration) -> String {
@@ -265,12 +271,25 @@ impl Media {
                 });
             }
             Message::Position(pos) => self.position = pos,
+            Message::BtProfileUpdated(bt) => self.bt_profile = bt,
+            Message::SetBtProfile(profile) => {
+                if let Some(bt) = &mut self.bt_profile {
+                    bt.active_profile = profile.clone();
+                    let card_name = bt.card_name.clone();
+                    return Task::future(async move {
+                        Message::BtProfileUpdated(
+                            bt_audio::set_card_profile(card_name, profile).await,
+                        )
+                    });
+                }
+            }
         }
         Task::none()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
         let mpris = mpris::mpris_subscription("hub-mpris").map(Message::Mpris);
+        let bt = bt_audio::bt_profile_subscription().map(Message::BtProfileUpdated);
         let playing = matches!(
             self.current_status().map(|s| &s.status),
             Some(PlaybackStatus::Playing)
@@ -278,15 +297,72 @@ impl Media {
         if playing {
             Subscription::batch([
                 mpris,
+                bt,
                 time::every(Duration::from_secs(1)).map(|_| Message::Tick),
             ])
         } else {
-            mpris
+            Subscription::batch([mpris, bt])
         }
+    }
+
+    fn bt_profile_switch(&self) -> Option<Element<'_, Message>> {
+        let bt = self.bt_profile.as_ref()?;
+        let is_a2dp = bt.is_a2dp();
+
+        let seg = |label: &'static str, active: bool, target: String| {
+            button::custom(text::caption(label))
+                .padding([2, 8])
+                .class(if active {
+                    theme::Button::Suggested
+                } else {
+                    theme::Button::Text
+                })
+                .on_press_maybe((!active).then_some(Message::SetBtProfile(target)))
+        };
+
+        let pill = row![
+            icon::from_name("audio-headphones-symbolic")
+                .size(14)
+                .symbolic(true),
+            seg("A2DP", is_a2dp, bt.a2dp_profile.clone()),
+            seg("HFP", !is_a2dp, bt.hfp_profile.clone()),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+
+        Some(
+            container(pill)
+                .padding([2, 4])
+                .class(theme::Container::custom(|theme| {
+                    let fg: cosmic::iced::Color = theme.cosmic().on_bg_color().into();
+                    cosmic::iced::widget::container::Style {
+                        background: Some(cosmic::iced::Background::Color(cosmic::iced::Color {
+                            a: 0.06,
+                            ..fg
+                        })),
+                        border: cosmic::iced::Border {
+                            radius: 8.0.into(),
+                            width: 1.0,
+                            color: cosmic::iced::Color { a: 0.12, ..fg },
+                        },
+                        ..Default::default()
+                    }
+                }))
+                .into(),
+        )
     }
 
     pub fn view(&self) -> Element<'_, Message> {
         let Some(status) = self.current_status() else {
+            if let Some(bt_switch) = self.bt_profile_switch() {
+                return column![
+                    row![space::horizontal().width(Length::Fill), bt_switch].width(Length::Fill),
+                    text::body("Insert 20 V-Bucks to continue"),
+                ]
+                .spacing(10)
+                .width(Length::Fill)
+                .into();
+            }
             return text::body("Insert 20 V-Bucks to continue").into();
         };
 
@@ -322,8 +398,10 @@ impl Media {
         };
 
         let mut header = row![source_badge, space::horizontal().width(Length::Fill)]
+            .spacing(6)
             .align_y(Alignment::Center)
-            .width(Length::Fill);
+            .width(Length::Fill)
+            .push_maybe(self.bt_profile_switch());
 
         if self.players.len() > 1 {
             let idx = self.current_index().unwrap_or(0);

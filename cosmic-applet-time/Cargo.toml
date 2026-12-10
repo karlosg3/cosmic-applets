@@ -30,3 +30,5 @@ futures-util = { workspace = true, features = ["sink"] }
 anyhow.workspace = true
 cosmic-notifications-util = { git = "https://github.com/pop-os/cosmic-notifications" }
 cosmic-notifications-config = { git = "https://github.com/pop-os/cosmic-notifications" }
+serde.workspace = true
+serde_json = "1.0"

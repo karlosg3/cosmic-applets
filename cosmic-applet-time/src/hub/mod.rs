@@ -5,6 +5,7 @@ use cosmic::{
     widget::{button, column, container, row, space, text},
 };
 
+mod bt_audio;
 mod media;
 mod mpris;
 mod notices;
