@@ -13,6 +13,7 @@ use zbus::names::OwnedBusName;
 use super::{
     bt_audio::{self, BtHeadsetProfile},
     mpris::{self, MprisRequest, MprisUpdate, PlayerStatus},
+    raise,
 };
 
 const RATES: [f64; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
@@ -204,6 +205,11 @@ impl Media {
                 let media_player = status.media_player.clone();
                 let track_id = status.track_id.clone();
                 let current_pos = self.position;
+                let window_names: Vec<String> = [&status.desktop_entry, &status.identity]
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect();
 
                 // Optimistically update local state for toggles
                 match &req {
@@ -243,7 +249,19 @@ impl Media {
                             player.set_volume(vol).await.map_err(Into::into)
                         }
                         MprisRequest::SetRate(rate) => player.set_rate(rate).await,
-                        MprisRequest::Raise => media_player.raise().await.map_err(Into::into),
+                        MprisRequest::Raise => {
+                            let activated = tokio::task::spawn_blocking(move || {
+                                raise::activate_window(&window_names)
+                            })
+                            .await;
+                            match activated {
+                                Ok(Ok(true)) => Ok(()),
+                                other => {
+                                    tracing::warn!("No window activated ({other:?}), using MPRIS");
+                                    media_player.raise().await.map_err(Into::into)
+                                }
+                            }
+                        }
                     };
                     if let Err(err) = res {
                         tracing::error!("MPRIS request failed: {err}");

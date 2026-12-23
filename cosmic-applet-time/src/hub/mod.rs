@@ -9,6 +9,7 @@ mod bt_audio;
 mod media;
 mod mpris;
 mod notices;
+mod raise;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
