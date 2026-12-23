@@ -14,7 +14,7 @@ use std::{
 };
 
 use bluer::{
-    Adapter, AdapterProperty, Address, Session, Uuid,
+    Adapter, AdapterProperty, Address, Session,
     agent::{Agent, AgentHandle},
 };
 
@@ -97,10 +97,10 @@ pub fn bluetooth_subscription<I: 'static + Hash + Copy + Send + Sync + Debug>(
 
                 // Initialize connection.
                 let mut session_state = loop {
-                    if let Ok(session) = Session::new().await {
-                        if let Ok(state) = BluerSessionState::new(session).await {
-                            break state;
-                        }
+                    if let Ok(session) = Session::new().await
+                        && let Ok(state) = BluerSessionState::new(session).await
+                    {
+                        break state;
                     }
 
                     retry_count = retry_count.saturating_add(1);
@@ -149,8 +149,6 @@ pub fn bluetooth_subscription<I: 'static + Hash + Copy + Send + Sync + Debug>(
                         },
 
                         BluerSessionEvent::AgentEvent(e) => BluerEvent::AgentEvent(e),
-
-                        _ => return,
                     };
 
                     _ = output.send(message).await;
@@ -349,7 +347,6 @@ pub enum BluerAgentEvent {
     RequestPasskey(BluerDevice),
     RequestConfirmation(BluerDevice, String, Sender<bool>), // Note mpsc channel is used bc the sender must be cloned in the iced Message machinery
     RequestDeviceAuthorization(BluerDevice, Sender<bool>),
-    RequestServiceAuthorization(BluerDevice, Uuid, Sender<bool>),
 }
 
 pub struct BluerSessionState {
@@ -375,7 +372,6 @@ impl BluerSessionState {
         let tx_clone_4 = tx.clone();
         let tx_clone_5 = tx.clone();
         let tx_clone_6 = tx.clone();
-        let tx_clone_7 = tx.clone();
         let adapter_clone_1 = adapter.clone();
         let adapter_clone_2 = adapter.clone();
         let adapter_clone_3 = adapter.clone();
@@ -508,25 +504,12 @@ impl BluerSessionState {
             })),
             authorize_service: Some(Box::new(move |req| {
                 let agent_clone = adapter_clone_7.clone();
-                let tx_clone = tx_clone_7.clone();
                 Box::pin(async move {
                     let Ok(device) = agent_clone.device(req.device) else {
                         return Err(bluer::agent::ReqError::Rejected);
                     };
-                    let (tx, mut rx) = channel(1);
-                    // TODO better describe the service to the user
-                    let _ = tx_clone
-                        .send(BluerSessionEvent::AgentEvent(
-                            BluerAgentEvent::RequestServiceAuthorization(
-                                BluerDevice::from_device(&device).await,
-                                req.service,
-                                tx,
-                            ),
-                        ))
-                        .await;
-                    let res = rx.recv().await;
-                    match res {
-                        Some(res) if res => Ok(()),
+                    match device.is_paired().await {
+                        Ok(true) => Ok(()),
                         _ => Err(bluer::agent::ReqError::Rejected),
                     }
                 })
@@ -620,57 +603,47 @@ impl BluerSessionState {
                             return;
                         };
 
-                        loop {
-                            let Some(adapter_event) = change_stream.next().await else {
-                                break;
-                            };
+                        while let Some(adapter_event) = change_stream.next().await {
                             match adapter_event {
                                 bluer::AdapterEvent::PropertyChanged(AdapterProperty::Powered(
                                     v,
                                 )) => {
                                     is_powered = v;
                                 }
-                                e => {
-                                    match e {
-                                        bluer::AdapterEvent::DeviceAdded(address)
-                                            if !devices.iter().any(|d| d.address == address) =>
-                                        {
-                                            devices =
-                                                build_device_list(Vec::new(), &adapter_clone).await;
-                                            for d in devices.iter().filter(|d| {
-                                                d.paired_and_trusted()
-                                                    && !matches!(
-                                                        d.status,
-                                                        BluerDeviceStatus::Connected
-                                                    )
-                                            }) {
-                                                _ = req_tx
-                                                    .send(BluerRequest::ConnectDevice(d.address))
-                                                    .await;
-                                            }
-                                        }
-                                        bluer::AdapterEvent::DeviceRemoved(address)
-                                            if devices.iter().any(|d| d.address == address) =>
-                                        {
-                                            // Remove the device from new_devices if it exists
-                                            devices.retain(|d| d.address != address);
-                                        }
-
-                                        bluer::AdapterEvent::PropertyChanged(p) => {
-                                            tracing::info!("property change ignored {p:?}");
-                                            interval.tick().await;
-                                            continue;
-                                        }
-                                        bluer::AdapterEvent::DeviceAdded(address)
-                                        | bluer::AdapterEvent::DeviceRemoved(address) => {
-                                            tracing::info!(
-                                                "device change that is already handled {address}"
-                                            );
-                                            interval.tick().await;
-                                            continue;
+                                e => match e {
+                                    bluer::AdapterEvent::DeviceAdded(address)
+                                        if !devices.iter().any(|d| d.address == address) =>
+                                    {
+                                        devices =
+                                            build_device_list(Vec::new(), &adapter_clone).await;
+                                        for d in devices.iter().filter(|d| {
+                                            d.paired_and_trusted()
+                                                && !matches!(d.status, BluerDeviceStatus::Connected)
+                                        }) {
+                                            _ = req_tx
+                                                .send(BluerRequest::ConnectDevice(d.address))
+                                                .await;
                                         }
                                     }
-                                }
+                                    bluer::AdapterEvent::DeviceRemoved(address)
+                                        if devices.iter().any(|d| d.address == address) =>
+                                    {
+                                        devices.retain(|d| d.address != address);
+                                    }
+                                    bluer::AdapterEvent::PropertyChanged(p) => {
+                                        tracing::info!("property change ignored {p:?}");
+                                        interval.tick().await;
+                                        continue;
+                                    }
+                                    bluer::AdapterEvent::DeviceAdded(address)
+                                    | bluer::AdapterEvent::DeviceRemoved(address) => {
+                                        tracing::info!(
+                                            "device change that is already handled {address}"
+                                        );
+                                        interval.tick().await;
+                                        continue;
+                                    }
+                                },
                             }
 
                             // Always refresh power state from the adapter
@@ -750,18 +723,16 @@ impl BluerSessionState {
                                         (name == cname).then_some(id.to_string())
                                     })
                                 })
-                            {
-                                if let Err(err) = tokio::process::Command::new("rfkill")
+                                && let Err(err) = tokio::process::Command::new("rfkill")
                                     .env("PATH", rfkill_path_var())
                                     .arg(if *enabled { "unblock" } else { "block" })
                                     .arg(id)
                                     .output()
                                     .await
-                                {
-                                    tracing::error!(
-                                        "Failed to set bluetooth state using rfkill. {err:?}"
-                                    );
-                                }
+                            {
+                                tracing::error!(
+                                    "Failed to set bluetooth state using rfkill. {err:?}"
+                                );
                             }
 
                             if *enabled {

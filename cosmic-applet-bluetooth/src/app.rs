@@ -17,14 +17,14 @@ use cosmic::{
     iced::core::window,
     iced::{
         self, Alignment, Length, Subscription,
-        platform_specific::shell::wayland::commands::popup::{destroy_popup, get_popup},
+        platform_specific::shell::wayland::commands::popup::destroy_popup,
         widget::{Column, column, container, row},
     },
     theme,
     widget::{button, divider, icon, indeterminate_circular, scrollable, text},
 };
 use futures::FutureExt;
-use std::{collections::HashMap, sync::LazyLock, time::Duration};
+use std::{collections::HashMap, time::Duration};
 use tokio::sync::mpsc::Sender;
 
 use crate::{
@@ -150,7 +150,7 @@ impl cosmic::Application for CosmicBluetoothApplet {
             }
             Message::BluetoothEvent(e) => match e {
                 BluerEvent::RequestResponse {
-                    req,
+                    req: _,
                     state,
                     err_msg,
                 } => {
@@ -187,14 +187,6 @@ impl cosmic::Application for CosmicBluetoothApplet {
                     }
                     crate::bluetooth::BluerAgentEvent::RequestDeviceAuthorization(_d, _tx) => {
                         // TODO anything to be done here?
-                    }
-                    crate::bluetooth::BluerAgentEvent::RequestServiceAuthorization(
-                        _d,
-                        _service,
-                        _tx,
-                    ) => {
-                        // my headphones seem to always request this
-                        // doesn't seem to be defined in the UX mockups
                     }
                 },
             },
@@ -256,8 +248,7 @@ impl cosmic::Application for CosmicBluetoothApplet {
                 }
             }
             Message::CloseRequested(id) => {
-                if Some(id) == self.popup {
-                    self.popup = None;
+                if Some(id) == self.popup.take() {
                     set_discovery(false);
                 }
                 return cosmic::task::future(
@@ -288,7 +279,7 @@ impl cosmic::Application for CosmicBluetoothApplet {
                         cmd.env("XDG_ACTIVATION_TOKEN", &token);
                         cmd.env("DESKTOP_STARTUP_ID", &token);
                     }
-                    tokio::spawn(cosmic::process::spawn(cmd));
+                    tokio::spawn(cosmic_launch::process::spawn(cmd));
                 }
             },
             Message::ToggleBluetooth(enabled) => {
@@ -313,8 +304,12 @@ impl cosmic::Application for CosmicBluetoothApplet {
     fn view(&self) -> Element<'_, Message> {
         self.core
             .applet
-            .icon_button(&self.icon_name)
-            .on_press_down(Message::TogglePopup)
+            .autosize_window(
+                self.core
+                    .applet
+                    .icon_button(&self.icon_name)
+                    .on_press(Message::TogglePopup),
+            )
             .into()
     }
 

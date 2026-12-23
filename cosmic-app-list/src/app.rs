@@ -32,8 +32,8 @@ use cosmic::{
         advanced::text::{Ellipsize, EllipsizeHeightLimit},
         clipboard::mime::{AllowedMimeTypes, AsMimeTypes},
         event::listen_with,
-        platform_specific::shell::commands::popup::{destroy_popup, get_popup},
-        runtime::{core::event, dnd::peek_dnd, platform_specific::wayland::CornerRadius},
+        platform_specific::shell::commands::popup::destroy_popup,
+        runtime::{core::event, dnd::peek_dnd},
         widget::{
             Column, Row, column, hover, mouse_area, row,
             rule::vertical as vertical_rule,
@@ -57,13 +57,20 @@ use cosmic::{
     widget::DndSource,
 };
 use cosmic_app_list_config::{APP_ID, AppListConfig};
+use cosmic_launch::gpu;
 use cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State;
-use futures::future::pending;
 use rustc_hash::FxHashMap;
-use std::{borrow::Cow, path::PathBuf, rc::Rc, str::FromStr, time::Duration};
-use switcheroo_control::Gpu;
-use tokio::time::sleep;
+use std::{
+    borrow::Cow,
+    path::PathBuf,
+    rc::Rc,
+    str::FromStr,
+    sync::{Arc, OnceLock},
+};
 use url::Url;
+
+/// Shared zbus session connection for reuse
+pub static SHARED_ZBUS_SESSION: OnceLock<Option<zbus::Connection>> = OnceLock::new();
 
 static MIME_TYPE: &str = "text/uri-list";
 
@@ -171,20 +178,20 @@ struct DockItem {
     id: u32,
     toplevels: Vec<(ToplevelInfo, Option<WaylandImage>)>,
     // Information found in the .desktop file
-    desktop_info: DesktopEntry,
+    desktop_info: Arc<DesktopEntry>,
     // We must use this because the id in `DesktopEntry` is an estimation.
     // Thus, if we unpin an item, we want to be sure to use the real id
     original_app_id: String,
 }
 
 impl DockItem {
+    #[allow(clippy::too_many_arguments)]
     fn as_icon(
         &self,
         applet: &Context,
         rectangle_tracker: Option<&RectangleTracker<DockItemId>>,
         interaction_enabled: bool,
         dnd_source_enabled: bool,
-        gpus: Option<&[Gpu]>,
         is_focused: bool,
         dot_border_radius: [f32; 4],
         window_id: window::Id,
@@ -291,7 +298,7 @@ impl DockItem {
             mouse_area(
                 icon_button
                     .on_press_maybe(if toplevel_count == 0 {
-                        launch_on_preferred_gpu(desktop_info, gpus)
+                        Some(Message::Exec(Arc::clone(desktop_info), None, None))
                     } else if toplevel_count == 1 {
                         filtered_toplevels
                             .first()
@@ -303,10 +310,7 @@ impl DockItem {
                     .height(Length::Shrink),
             )
             .on_right_release(Message::Popup(*id, window_id))
-            .on_middle_release({
-                launch_on_preferred_gpu(desktop_info, gpus)
-                    .unwrap_or(Message::Popup(*id, window_id))
-            })
+            .on_middle_release(Message::Exec(Arc::clone(desktop_info), None, None))
             .into()
         } else {
             icon_button.into()
@@ -355,10 +359,9 @@ pub struct Popup {
 }
 
 #[derive(Clone, Default)]
-struct CosmicAppList {
+pub struct CosmicAppList {
     core: cosmic::app::Core,
     popup: Option<Popup>,
-    subscription_ctr: u32,
     item_ctr: u32,
     desktop_entries: Vec<DesktopEntry>,
     active_list: Vec<DockItem>,
@@ -371,10 +374,10 @@ struct CosmicAppList {
     rectangles: FxHashMap<DockItemId, iced::Rectangle>,
     dnd_offer: Option<DndOffer>,
     is_listening_for_dnd: bool,
-    gpus: Option<Vec<Gpu>>,
+    gpus: Option<Arc<[gpu::Descriptor]>>,
     active_workspaces: Vec<ExtWorkspaceHandleV1>,
     output_list: FxHashMap<WlOutput, OutputInfo>,
-    locales: Vec<String>,
+    locales: Arc<[String]>,
     overflow_favorites_popup: Option<window::Id>,
     overflow_active_popup: Option<window::Id>,
 }
@@ -386,19 +389,18 @@ pub enum PopupType {
 }
 
 #[derive(Debug, Clone)]
-enum Message {
-    Wayland(WaylandUpdate),
+pub enum Message {
+    Wayland(Box<WaylandUpdate>),
     PinApp(u32),
     UnpinApp(u32),
     Popup(u32, window::Id),
     Pressed(window::Id),
     ToplevelListPopup(u32, window::Id),
-    GpuRequest(Option<Vec<Gpu>>),
     CloseRequested(window::Id),
     ClosePopup,
     Activate(ExtForeignToplevelHandleV1),
     Toggle(ExtForeignToplevelHandleV1),
-    Exec(String, Option<usize>, bool),
+    Exec(Arc<DesktopEntry>, Option<String>, Option<gpu::Preference>),
     CloseToplevel(ExtForeignToplevelHandleV1),
     Quit(String),
     NewSeat(WlSeat),
@@ -413,67 +415,18 @@ enum Message {
     DndData(Option<DndPathBuf>),
     StartListeningForDnd,
     StopListeningForDnd,
-    IncrementSubscriptionCtr,
     ConfigUpdated(AppListConfig),
     OpenFavorites,
     OpenActive,
     Surface(surface::Action<Message>),
 }
 
-fn index_in_list(
-    mut list_len: usize,
-    item_size: f32,
-    divider_size: f32,
-    existing_preview: Option<usize>,
-    pos_in_list: f32,
-) -> usize {
-    if existing_preview.is_some() {
-        list_len += 1;
-    }
-
-    let index = if (list_len == 0) || (pos_in_list < item_size / 2.0) {
+fn index_in_list(list_len: usize, item_size: f32, divider_size: f32, pos_in_list: f32) -> usize {
+    if (list_len == 0) || (pos_in_list < item_size / 2.0) {
         0
     } else {
-        let mut i = 1;
-        let mut pos = item_size / 2.0;
-        while i < list_len {
-            let next_pos = pos + item_size + divider_size;
-            if pos < pos_in_list && pos_in_list < next_pos {
-                break;
-            }
-            pos = next_pos;
-            i += 1;
-        }
-        i
-    };
-
-    if let Some(existing_preview) = existing_preview {
-        if index >= existing_preview {
-            index.saturating_sub(1)
-        } else {
-            index
-        }
-    } else {
-        index
+        (pos_in_list / (item_size + divider_size)) as usize
     }
-}
-
-async fn try_get_gpus() -> Option<Vec<Gpu>> {
-    let connection = zbus::Connection::system().await.ok()?;
-    let proxy = switcheroo_control::SwitcherooControlProxy::new(&connection)
-        .await
-        .ok()?;
-
-    if !proxy.has_dual_gpu().await.ok()? {
-        return None;
-    }
-
-    let gpus = proxy.get_gpus().await.ok()?;
-    if gpus.is_empty() {
-        return None;
-    }
-
-    Some(gpus)
 }
 
 const TOPLEVEL_BUTTON_WIDTH: f32 = 192.0;
@@ -635,6 +588,15 @@ fn find_desktop_entries<'a>(
     })
 }
 
+#[inline]
+fn gpu_preference(desktop_entry: &DesktopEntry) -> gpu::Preference {
+    if desktop_entry.prefers_non_default_gpu() {
+        gpu::Preference::NonDefault
+    } else {
+        gpu::Preference::Default
+    }
+}
+
 impl CosmicAppList {
     // Cache all desktop entries to use when new apps are added to the dock.
     fn update_desktop_entries(&mut self) {
@@ -661,7 +623,7 @@ impl CosmicAppList {
                     .output_list
                     .iter()
                     .find(|(_, info)| info.name.as_ref() == Some(&self.core.applet.output_name))
-                    .map_or(true, |(active_output, _)| {
+                    .is_none_or(|(active_output, _)| {
                         toplevel_info
                             .output
                             .iter()
@@ -681,7 +643,7 @@ impl CosmicAppList {
             .map(|(pinned_ctr, (e, original_id))| DockItem {
                 id: pinned_ctr as u32,
                 toplevels: Vec::new(),
-                desktop_info: e,
+                desktop_info: Arc::new(e),
                 original_app_id: original_id.clone(),
             })
             .collect();
@@ -790,13 +752,13 @@ impl CosmicAppList {
         info: &ToplevelInfo,
         unicase_appid: Ascii<&str>,
     ) -> DesktopEntry {
-        if let Some(appid) = fde::find_app_by_id(&self.desktop_entries, unicase_appid) {
-            appid.clone()
+        if let Some(entry) = fde::find_app_by_id(&self.desktop_entries, unicase_appid) {
+            entry.clone()
         } else {
             // Update desktop entries in case it was not found.
             self.update_desktop_entries();
-            if let Some(appid) = fde::find_app_by_id(&self.desktop_entries, unicase_appid) {
-                appid.clone()
+            if let Some(entry) = fde::find_app_by_id(&self.desktop_entries, unicase_appid) {
+                entry.clone()
             } else {
                 tracing::error!(id = info.app_id, "could not find desktop entry for app");
                 let mut fallback_entry = fde::DesktopEntry::from_appid(info.app_id.clone());
@@ -844,27 +806,40 @@ impl cosmic::Application for CosmicAppList {
     fn init(core: cosmic::app::Core, _flags: Self::Flags) -> (Self, app::Task<Self::Message>) {
         let config = Config::new(APP_ID, AppListConfig::VERSION)
             .ok()
-            .and_then(|c| AppListConfig::get_entry(&c).ok())
+            .map(|c| AppListConfig::get_entry(&c).unwrap_or_else(|(_, config)| config))
             .unwrap_or_default();
+
+        let gpus = futures::executor::block_on(async {
+            // Initialize dbus connections for shared reuse.
+            let (session, system) =
+                futures::future::join(zbus::Connection::session(), zbus::Connection::system())
+                    .await;
+
+            // Get a list of available GPUs.
+            let mut gpus: Option<Arc<[gpu::Descriptor]>> = None;
+            if let Ok(conn) = system.as_ref() {
+                gpus = cosmic_launch::gpu::enumerate(conn)
+                    .await
+                    .map(|iter| Arc::from(iter.collect::<Vec<_>>()));
+            }
+
+            _ = SHARED_ZBUS_SESSION.set(session.ok());
+
+            gpus
+        });
 
         let mut app_list = Self {
             core,
             config,
-            locales: get_languages_from_env(),
+            gpus,
+            locales: Arc::from(get_languages_from_env()),
             ..Default::default()
         };
 
         app_list.update_desktop_entries();
         app_list.update_pinned_list();
-
         app_list.item_ctr = app_list.pinned_list.len() as u32;
-
-        (
-            app_list,
-            Task::perform(try_get_gpus(), |gpus| {
-                cosmic::Action::App(Message::GpuRequest(gpus))
-            }),
-        )
+        (app_list, Task::none())
     }
 
     fn core(&self) -> &cosmic::app::Core {
@@ -904,7 +879,6 @@ impl cosmic::Application for CosmicAppList {
                         tracing::error!("No rectangle found for toplevel group");
                         return Task::none();
                     };
-                    let corners = self.core.system_theme().cosmic().corner_radii.radius_s;
                     let popup_task =
                         cosmic::surface::surface_task(cosmic::surface::action::app_popup(
                             move |_| LiveSettings::default(),
@@ -941,10 +915,7 @@ impl cosmic::Application for CosmicAppList {
                             None,
                         ));
 
-                    let gpu_update = Task::perform(try_get_gpus(), |gpus| {
-                        cosmic::Action::App(Message::GpuRequest(gpus))
-                    });
-                    return Task::batch([gpu_update, popup_task]);
+                    return popup_task;
                 }
             }
             Message::ToplevelListPopup(id, parent_window_id) => {
@@ -1138,20 +1109,20 @@ impl cosmic::Application for CosmicAppList {
             }
             Message::DragFinished => {
                 if let Some((_, mut toplevel_group, _, _pinned_pos)) = self.dnd_source.take() {
-                    if self.dnd_offer.take().is_some() {
-                        if let Some((_, toplevel_group, _, pinned_pos)) = self.dnd_source.as_ref() {
-                            let mut pos = 0;
-                            self.pinned_list.retain_mut(|pinned| {
-                                let matched_id =
-                                    pinned.desktop_info.id() == toplevel_group.desktop_info.id();
-                                let pinned_match =
-                                    pinned_pos.is_some_and(|pinned_pos| pinned_pos == pos);
-                                let ret = !matched_id || pinned_match;
+                    if self.dnd_offer.take().is_some()
+                        && let Some((_, toplevel_group, _, pinned_pos)) = self.dnd_source.as_ref()
+                    {
+                        let mut pos = 0;
+                        self.pinned_list.retain_mut(|pinned| {
+                            let matched_id =
+                                pinned.desktop_info.id() == toplevel_group.desktop_info.id();
+                            let pinned_match =
+                                pinned_pos.is_some_and(|pinned_pos| pinned_pos == pos);
+                            let ret = !matched_id || pinned_match;
 
-                                pos += 1;
-                                ret
-                            });
-                        }
+                            pos += 1;
+                            ret
+                        });
                     }
 
                     if !self
@@ -1175,7 +1146,7 @@ impl cosmic::Application for CosmicAppList {
                     PanelAnchor::Left | PanelAnchor::Right => y as f32,
                 };
                 let num_pinned = self.pinned_list.len();
-                let index = index_in_list(num_pinned, item_size as f32, 4.0, None, pos_in_list);
+                let index = index_in_list(num_pinned, item_size as f32, 4.0, pos_in_list);
                 self.dnd_offer = Some(DndOffer {
                     preview_index: index,
                     ..DndOffer::default()
@@ -1197,13 +1168,7 @@ impl cosmic::Application for CosmicAppList {
                     PanelAnchor::Left | PanelAnchor::Right => y as f32,
                 };
                 let num_pinned = self.pinned_list.len();
-                let index = index_in_list(
-                    num_pinned,
-                    item_size as f32,
-                    4.0,
-                    self.dnd_offer.as_ref().map(|o| o.preview_index),
-                    pos_in_list,
-                );
+                let index = index_in_list(num_pinned, item_size as f32, 4.0, pos_in_list);
                 if let Some(o) = self.dnd_offer.as_mut() {
                     o.preview_index = index;
                 }
@@ -1228,16 +1193,16 @@ impl cosmic::Application for CosmicAppList {
                     tracing::error!("Couldn't peek at hovered path.");
                     return Task::none();
                 };
-                if let Some(DndOffer { dock_item, .. }) = self.dnd_offer.as_mut() {
-                    if let Ok(de) = fde::DesktopEntry::from_path(file_path.0, Some(&self.locales)) {
-                        self.item_ctr += 1;
-                        *dock_item = Some(DockItem {
-                            id: self.item_ctr,
-                            toplevels: Vec::new(),
-                            original_app_id: de.id().to_string(),
-                            desktop_info: de,
-                        });
-                    }
+                if let Some(DndOffer { dock_item, .. }) = self.dnd_offer.as_mut()
+                    && let Ok(de) = fde::DesktopEntry::from_path(file_path.0, Some(&self.locales))
+                {
+                    self.item_ctr += 1;
+                    *dock_item = Some(DockItem {
+                        id: self.item_ctr,
+                        toplevels: Vec::new(),
+                        original_app_id: de.id().to_string(),
+                        desktop_info: Arc::new(de),
+                    });
                 }
             }
             Message::DndDropFinished => {
@@ -1290,7 +1255,7 @@ impl cosmic::Application for CosmicAppList {
                 }
             }
             Message::Wayland(event) => {
-                match event {
+                match *event {
                     WaylandUpdate::Init(tx) => {
                         self.wayland_sender.replace(tx);
                     }
@@ -1311,26 +1276,7 @@ impl cosmic::Application for CosmicAppList {
                         }
                     }
                     WaylandUpdate::Finished => {
-                        for t in &mut self.pinned_list {
-                            t.toplevels.clear();
-                        }
-                        self.active_list.clear();
-                        let subscription_ctr = self.subscription_ctr;
-                        let rand_d = fastrand::u64(0..100);
-                        return iced::Task::perform(
-                            async move {
-                                if let Some(millis) = 2u64
-                                    .checked_pow(subscription_ctr)
-                                    .and_then(|d| d.checked_add(rand_d))
-                                {
-                                    sleep(Duration::from_millis(millis)).await;
-                                } else {
-                                    pending::<()>().await;
-                                }
-                            },
-                            |()| Message::IncrementSubscriptionCtr,
-                        )
-                        .map(cosmic::action::app);
+                        std::process::exit(1);
                     }
                     WaylandUpdate::Toplevel(event) => match event {
                         ToplevelUpdate::Add(mut info) => {
@@ -1357,7 +1303,7 @@ impl cosmic::Application for CosmicAppList {
                                     id: self.item_ctr,
                                     original_app_id: info.app_id.clone(),
                                     toplevels: vec![(info, None)],
-                                    desktop_info: new_desktop_info,
+                                    desktop_info: Arc::new(new_desktop_info),
                                 });
                             }
                         }
@@ -1445,7 +1391,7 @@ impl cosmic::Application for CosmicAppList {
                                         id: self.item_ctr,
                                         original_app_id: info.app_id.clone(),
                                         toplevels: vec![(info, None)],
-                                        desktop_info: new_desktop_entry,
+                                        desktop_info: Arc::new(new_desktop_entry),
                                     });
                                 }
                             }
@@ -1464,33 +1410,40 @@ impl cosmic::Application for CosmicAppList {
                         }
                     },
                     WaylandUpdate::ActivationToken {
+                        entry,
+                        action,
                         token,
-                        app_id,
-                        exec,
-                        gpu_idx,
-                        terminal,
+                        gpu_override,
                     } => {
-                        let mut envs = Vec::new();
+                        let Some(conn) = SHARED_ZBUS_SESSION.get().unwrap() else {
+                            return Task::none();
+                        };
+
+                        let mut env_vars = Vec::new();
                         if let Some(token) = token {
-                            envs.push(("XDG_ACTIVATION_TOKEN".to_string(), token.clone()));
-                            envs.push(("DESKTOP_STARTUP_ID".to_string(), token));
+                            env_vars.push(("XDG_ACTIVATION_TOKEN".to_string(), token.clone()));
+                            env_vars.push(("DESKTOP_STARTUP_ID".to_string(), token));
                         }
-                        if let (Some(gpus), Some(idx)) = (self.gpus.as_ref(), gpu_idx) {
-                            envs.extend(
-                                gpus[idx]
-                                    .environment
-                                    .iter()
-                                    .map(|(k, v)| (k.clone(), v.clone())),
-                            );
-                        }
+
+                        let entry =
+                            cosmic_launch::EntryLauncher::new(entry, Arc::clone(&self.locales));
+
+                        let conn = conn.clone();
+                        let gpus = self.gpus.clone();
                         tokio::spawn(async move {
-                            cosmic::desktop::spawn_desktop_exec(
-                                exec,
-                                envs,
-                                app_id.as_deref(),
-                                terminal,
+                            if let Err(why) = cosmic_launch::spawn(
+                                &conn,
+                                &entry,
+                                action.as_deref(),
+                                gpus.as_deref().unwrap_or_default(),
+                                gpu_override,
+                                env_vars,
+                                &[] as &[String],
                             )
-                            .await;
+                            .await
+                            {
+                                tracing::error!(?why, "failed to spawn application");
+                            }
                         });
                     }
                 }
@@ -1501,13 +1454,12 @@ impl cosmic::Application for CosmicAppList {
             Message::RemovedSeat => {
                 self.seat.take();
             }
-            Message::Exec(exec, gpu_idx, terminal) => {
+            Message::Exec(entry, action, gpu_override) => {
                 if let Some(tx) = self.wayland_sender.as_ref() {
                     let _ = tx.send(WaylandRequest::TokenRequest {
-                        app_id: Self::APP_ID.to_string(),
-                        exec,
-                        gpu_idx,
-                        terminal,
+                        entry,
+                        action,
+                        gpu_override,
                     });
                 }
             }
@@ -1529,9 +1481,6 @@ impl cosmic::Application for CosmicAppList {
             }
             Message::StopListeningForDnd => {
                 self.is_listening_for_dnd = false;
-            }
-            Message::IncrementSubscriptionCtr => {
-                self.subscription_ctr += 1;
             }
             Message::ConfigUpdated(config) => {
                 self.config = config;
@@ -1562,7 +1511,7 @@ impl cosmic::Application for CosmicAppList {
                                 DockItem {
                                     id: self.item_ctr,
                                     toplevels: Vec::new(),
-                                    desktop_info: de.clone(),
+                                    desktop_info: Arc::new(de),
                                     original_app_id: original_id.clone(),
                                 }
                             }
@@ -1579,9 +1528,6 @@ impl cosmic::Application for CosmicAppList {
                 if self.overflow_favorites_popup.is_some_and(|p| p == id) {
                     self.overflow_favorites_popup = None;
                 }
-            }
-            Message::GpuRequest(gpus) => {
-                self.gpus = gpus;
             }
             Message::OpenActive => {
                 let create_new = self.overflow_active_popup.is_none();
@@ -1761,6 +1707,11 @@ impl cosmic::Application for CosmicAppList {
         } else {
             0
         };
+        let curr_dragging_id: Option<String> = self
+            .dnd_offer
+            .as_ref()
+            .and_then(|dnd_offer| dnd_offer.dock_item.as_ref())
+            .map(|dock_item| dock_item.original_app_id.clone());
         let favorites: Vec<_> = self
             .pinned_list
             .iter()
@@ -1777,6 +1728,12 @@ impl cosmic::Application for CosmicAppList {
         let mut favorites: Vec<_> = favorites[favorite_to_remove..]
             .iter()
             .rev()
+            // If dnd_offer is Some, then the user is dragging a favorite app icon. Don't add the icon here, it'll get inserted later at mouse position
+            .filter(|dock_item| {
+                curr_dragging_id.as_ref().map_or(true, |dragging_id| {
+                    dragging_id != &dock_item.original_app_id
+                })
+            })
             .map(|dock_item| {
                 let filtered_is_focused = dock_item
                     .toplevels
@@ -1792,7 +1749,6 @@ impl cosmic::Application for CosmicAppList {
                             self.rectangle_tracker.as_ref(),
                             self.popup.is_none(),
                             self.config.enable_drag_source,
-                            self.gpus.as_deref(),
                             filtered_is_focused,
                             dot_radius,
                             self.core.main_window_id().unwrap(),
@@ -1852,7 +1808,6 @@ impl cosmic::Application for CosmicAppList {
                     None,
                     false,
                     self.config.enable_drag_source,
-                    self.gpus.as_deref(),
                     filtered_is_focused,
                     dot_radius,
                     self.core.main_window_id().unwrap(),
@@ -1905,7 +1860,6 @@ impl cosmic::Application for CosmicAppList {
                                 self.rectangle_tracker.as_ref(),
                                 self.popup.is_none(),
                                 self.config.enable_drag_source,
-                                self.gpus.as_deref(),
                                 filtered_is_focused,
                                 dot_radius,
                                 self.core.main_window_id().unwrap(),
@@ -2110,53 +2064,69 @@ impl cosmic::Application for CosmicAppList {
                     let mut content =
                         menu::menu_column::MenuColumn::with_capacity(4).align_x(Alignment::Center);
 
-                    if let Some(exec) = desktop_info.exec() {
+                    if desktop_info.exec().is_some() {
                         if !toplevels.is_empty() {
-                            content =
-                                content.push(menu_button(text::body(fl!("new-window"))).on_press(
-                                    Message::Exec(exec.to_string(), None, desktop_info.terminal()),
-                                ));
+                            if !desktop_info.single_main_window() {
+                                content = content.push(
+                                    menu_button(text::body(fl!("new-window"))).on_press(
+                                        Message::Exec(Arc::clone(desktop_info), None, None),
+                                    ),
+                                );
+                            }
                         } else if let Some(gpus) = self.gpus.as_ref() {
-                            let default_idx = preferred_gpu_idx(desktop_info, gpus.iter());
+                            let default_idx = gpu_preference(desktop_info).preferred(gpus);
+
                             for (i, gpu) in gpus.iter().enumerate() {
                                 content = content.push(
                                     menu_button(text::body(format!(
                                         "{} {}",
                                         fl!("run-on", gpu = gpu.name.clone()),
-                                        if i == default_idx {
+                                        if Some(i) == default_idx {
                                             fl!("run-on-default")
                                         } else {
                                             String::new()
                                         }
                                     )))
                                     .on_press(Message::Exec(
-                                        exec.to_string(),
-                                        Some(i),
-                                        desktop_info.terminal(),
+                                        Arc::clone(desktop_info),
+                                        None,
+                                        if Some(i) == default_idx {
+                                            None
+                                        } else {
+                                            Some(gpu::Preference::Id(i))
+                                        },
                                     )),
                                 );
                             }
                         } else {
-                            content = content.push(menu_button(text::body(fl!("run"))).on_press(
-                                Message::Exec(exec.to_string(), None, desktop_info.terminal()),
-                            ));
+                            content = content.push(
+                                menu_button(text::body(fl!("run"))).on_press(Message::Exec(
+                                    Arc::clone(desktop_info),
+                                    None,
+                                    None,
+                                )),
+                            );
                         }
                         for action in desktop_info.actions().into_iter().flatten() {
                             if action == "new-window" {
                                 continue;
                             }
 
-                            let Some(exec) = desktop_info.action_entry(action, "Exec") else {
-                                continue;
-                            };
                             let Some(name) =
                                 desktop_info.action_entry_localized(action, "Name", &self.locales)
                             else {
                                 continue;
                             };
-                            content = content.push(menu_button(text::body(name)).on_press(
-                                Message::Exec(exec.into(), None, desktop_info.terminal()),
-                            ));
+
+                            content = content.push(
+                                menu_button(text::body(name.as_ref().to_owned())).on_press(
+                                    Message::Exec(
+                                        Arc::clone(desktop_info),
+                                        Some(action.to_string()),
+                                        None,
+                                    ),
+                                ),
+                            );
                         }
                         content = content.push(divider::horizontal::light());
                     }
@@ -2312,7 +2282,6 @@ impl cosmic::Application for CosmicAppList {
                                 self.rectangle_tracker.as_ref(),
                                 self.popup.is_none(),
                                 self.config.enable_drag_source,
-                                self.gpus.as_deref(),
                                 filtered_is_focused,
                                 dot_radius,
                                 id,
@@ -2420,7 +2389,6 @@ impl cosmic::Application for CosmicAppList {
                                 self.rectangle_tracker.as_ref(),
                                 self.popup.is_none(),
                                 self.config.enable_drag_source,
-                                self.gpus.as_deref(),
                                 filtered_is_focused,
                                 dot_radius,
                                 id,
@@ -2484,7 +2452,7 @@ impl cosmic::Application for CosmicAppList {
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
-            wayland_subscription().map(Message::Wayland),
+            wayland_subscription().map(|e| Message::Wayland(Box::new(e))),
             listen_with(|e, _, id| match e {
                 cosmic::iced::core::Event::PlatformSpecific(event::PlatformSpecific::Wayland(
                     event::wayland::Event::Seat(e, seat),
@@ -2514,26 +2482,6 @@ impl cosmic::Application for CosmicAppList {
     fn on_close_requested(&self, id: window::Id) -> Option<Message> {
         Some(Message::CloseRequested(id))
     }
-}
-
-fn launch_on_preferred_gpu(desktop_info: &DesktopEntry, gpus: Option<&[Gpu]>) -> Option<Message> {
-    let exec = desktop_info.exec()?;
-
-    let gpu_idx = gpus.map(|gpus| preferred_gpu_idx(desktop_info, gpus.iter()));
-
-    Some(Message::Exec(
-        exec.to_string(),
-        gpu_idx,
-        desktop_info.terminal(),
-    ))
-}
-
-fn preferred_gpu_idx<'a, I>(desktop_info: &DesktopEntry, mut gpus: I) -> usize
-where
-    I: Iterator<Item = &'a Gpu>,
-{
-    gpus.position(|gpu| gpu.default ^ desktop_info.prefers_non_default_gpu())
-        .unwrap_or(0)
 }
 
 #[derive(Debug, Default, Clone)]

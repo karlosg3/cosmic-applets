@@ -619,7 +619,7 @@ pub trait NotificationsApplet {
         summary: &str,
         body: &str,
         actions: Vec<&str>,
-        hints: HashMap<&str, zbus::zvariant::Value<'_>>,
+        hints: HashMap<&str, zbus::Variant<'_>>,
         expire_timeout: i32,
     ) -> zbus::Result<()>;
 
@@ -702,8 +702,7 @@ async fn setup_applet_proxy() -> anyhow::Result<(
 
     let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(raw_fd) };
     std_stream.set_nonblocking(true)?;
-    let unix_stream = tokio::net::UnixStream::from_std(std_stream)?;
-    let conn = Builder::socket(unix_stream).p2p().build().await?;
+    let conn = Builder::unix_stream(std_stream).p2p().build().await?;
 
     let proxy = NotificationsAppletProxy::new(&conn).await?;
 
@@ -745,7 +744,7 @@ pub trait FreedesktopNotifications {
         summary: &str,
         body: &str,
         actions: &[&str],
-        hints: HashMap<&str, zbus::zvariant::Value<'_>>,
+        hints: HashMap<&str, zbus::Variant<'_>>,
         expire_timeout: i32,
     ) -> zbus::Result<u32>;
 

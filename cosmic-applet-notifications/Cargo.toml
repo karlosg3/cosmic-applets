@@ -1,10 +1,11 @@
 [package]
 name = "cosmic-applet-notifications"
-version = "1.11.0"
+version = "1.12.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
+cosmic-launch = { workspace = true, features = ["systemd", "tokio"] }
 cosmic-notifications-util = { git = "https://github.com/pop-os/cosmic-notifications" }
 cosmic-notifications-config = { git = "https://github.com/pop-os/cosmic-notifications" }
 anyhow.workspace = true

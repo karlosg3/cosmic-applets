@@ -72,6 +72,8 @@ impl From<NewConnectionState> for AccessPoint {
 
 pub static SECURE_INPUT_WIFI: LazyLock<Id> = LazyLock::new(Id::unique);
 
+const MAX_LIST_HEIGHT: f32 = 300.0;
+
 type Uuid = Arc<str>;
 type Ssid = Arc<str>;
 
@@ -348,6 +350,14 @@ fn wifi_icon(strength: u8) -> &'static str {
     }
 }
 
+fn scrollable_list<'a>(
+    items: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    container(scrollable(column::with_children(items)).height(Length::Shrink))
+        .max_height(MAX_LIST_HEIGHT)
+        .into()
+}
+
 fn vpn_section<'a>(
     nm_state: &'a MyNetworkState,
     show_available_vpns: bool,
@@ -425,6 +435,7 @@ fn vpn_section<'a>(
         vpn_col = vpn_col.push(vpn_toggle_btn);
 
         if show_available_vpns {
+            let mut vpn_list = Vec::with_capacity(nm_state.known_vpns.len());
             for (uuid, connection) in &nm_state.known_vpns {
                 let id = match connection {
                     ConnectionSettings::Vpn { id } | ConnectionSettings::Wireguard { id } => {
@@ -470,7 +481,10 @@ fn vpn_section<'a>(
                     btn.on_press(Message::ActivateVpn(uuid.clone()))
                 };
 
-                vpn_col = vpn_col.push(btn);
+                vpn_list.push(btn.into());
+            }
+            if !vpn_list.is_empty() {
+                vpn_col = vpn_col.push(scrollable_list(vpn_list));
             }
         }
     }
@@ -693,7 +707,7 @@ fn snapshot_to_applet(snapshot: NetworkSnapshot) -> AppletSnapshot {
             }
         })
         .collect::<Vec<_>>();
-    wireless_access_points.sort_by(|a, b| b.strength.cmp(&a.strength));
+    wireless_access_points.sort_by_key(|a| std::cmp::Reverse(a.strength));
 
     let known_access_points = summary
         .wifi_groups
@@ -781,7 +795,7 @@ impl CosmicNetworkApplet {
                     .as_deref()
                     .unwrap_or("http://204.pop-os.org/"),
             );
-            tokio::spawn(cosmic::process::spawn(browser));
+            tokio::spawn(cosmic_launch::process::spawn(browser));
         }
     }
 
@@ -876,8 +890,20 @@ impl CosmicNetworkApplet {
                     (
                         "network-wired-disconnected-symbolic",
                         ActiveConnectionInfo::WiFi { strength, .. },
-                    ) => wifi_icon(*strength),
-                    (_, ActiveConnectionInfo::Wired { .. }) => "network-wired-symbolic",
+                    ) => match self.nm_state.nm_state.connectivity {
+                        ConnectivityState::Full => wifi_icon(*strength),
+                        ConnectivityState::Limited => "network-wireless-acquiring-symbolic",
+                        ConnectivityState::Portal => "network-wireless-acquiring-symbolic",
+                        _ => wifi_icon(*strength),
+                    },
+                    (_, ActiveConnectionInfo::Wired { .. }) => {
+                        match self.nm_state.nm_state.connectivity {
+                            ConnectivityState::Full => "network-wired-symbolic",
+                            ConnectivityState::Limited => "network-wired-acquiring-symbolic",
+                            ConnectivityState::Portal => "network-wired-acquiring-symbolic",
+                            _ => "network-wired-disconnected-symbolic",
+                        }
+                    }
                     _ => icon_name,
                 },
             )
@@ -1129,14 +1155,13 @@ impl cosmic::Application for CosmicNetworkApplet {
                                 let new_id = window::Id::unique();
                                 app.popup.replace(new_id);
 
-                                let popup_settings = app.core.applet.get_popup_settings(
+                                app.core.applet.get_popup_settings(
                                     app.core.main_window_id().unwrap(),
                                     new_id,
                                     None,
                                     None,
                                     None,
-                                );
-                                popup_settings
+                                )
                             },
                             None,
                         ),
@@ -1236,7 +1261,7 @@ impl cosmic::Application for CosmicNetworkApplet {
                         cmd.env("XDG_ACTIVATION_TOKEN", &token);
                         cmd.env("DESKTOP_STARTUP_ID", &token);
                     }
-                    tokio::spawn(cosmic::process::spawn(cmd));
+                    tokio::spawn(cosmic_launch::process::spawn(cmd));
                 }
             },
             Message::SelectDevice(device) => {
@@ -1445,11 +1470,11 @@ impl cosmic::Application for CosmicNetworkApplet {
                     tracing::debug!(
                         "NetworkManager restarted; refreshing network snapshot and secret agent"
                     );
-                    if let Some(mut tx) = self.secret_agent_reregister_tx.clone() {
-                        if let Err(e) = tx.unbounded_send(()) {
-                            tracing::warn!("secret agent re-registration task stopped: {e}");
-                            self.secret_agent_reregister_tx = None;
-                        }
+                    if let Some(tx) = self.secret_agent_reregister_tx.clone()
+                        && let Err(e) = tx.unbounded_send(())
+                    {
+                        tracing::warn!("secret agent re-registration task stopped: {e}");
+                        self.secret_agent_reregister_tx = None;
                     }
                 }
                 return snapshot_task().map(cosmic::Action::App);
@@ -1614,8 +1639,12 @@ impl cosmic::Application for CosmicNetworkApplet {
     fn view(&self) -> Element<'_, Message> {
         self.core
             .applet
-            .icon_button(&self.icon_name)
-            .on_press_down(Message::TogglePopup)
+            .autosize_window(
+                self.core
+                    .applet
+                    .icon_button(&self.icon_name)
+                    .on_press(Message::TogglePopup),
+            )
             .into()
     }
 
@@ -2004,7 +2033,7 @@ impl cosmic::Application for CosmicNetworkApplet {
                         .icon_size(16)
                         .on_press(Message::ResetFailedKnownSsid(
                             known.ssid.to_string(),
-                            known.hw_address.clone(),
+                            known.hw_address,
                         ))
                         .into(),
                 );
@@ -2237,10 +2266,7 @@ impl cosmic::Application for CosmicNetworkApplet {
                     .on_press(Message::SelectWirelessAccessPoint(ap.clone()));
                     button.into()
                 });
-            content = content.push(
-                scrollable::<'_, Message>(column::with_children(list_col))
-                    .height(Length::Fixed(300.0)),
-            );
+            content = content.push(scrollable_list(list_col));
         }
 
         // Add VPN connections section after wireless networks when they are expanded

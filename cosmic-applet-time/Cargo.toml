@@ -1,6 +1,6 @@
 [package]
 name = "cosmic-applet-time"
-version = "1.11.0"
+version = "1.12.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -9,7 +9,8 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
 ] }
 cosmic-applets-config.workspace = true
-jiff = "0.2"
+cosmic-launch = { workspace = true, features = ["systemd", "tokio"] }
+jiff = "1.0"
 i18n-embed-fl.workspace = true
 i18n-embed.workspace = true
 libcosmic.workspace = true
@@ -20,8 +21,10 @@ tracing-subscriber.workspace = true
 tracing.workspace = true
 icu = { version = "2.1.1", features = ["compiled_data"] }
 zbus = { workspace = true, features = ["tokio", "p2p"] }
-timedate-zbus = { git = "https://github.com/pop-os/dbus-settings-bindings" }
-logind-zbus = "5.3.2"
+timedate1-zbus = { git = "https://github.com/pop-os/dbus-settings-bindings" }
+cosmic-login1-zbus = { git = "https://github.com/pop-os/dbus-settings-bindings" }
+# mpris2-zbus still exposes jiff 0.2 types in its public API
+jiff-mpris = { package = "jiff", version = "0.2" }
 mpris2-zbus = { git = "https://github.com/pop-os/dbus-settings-bindings" }
 url = "2"
 urlencoding = "2.1.3"

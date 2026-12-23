@@ -7,7 +7,7 @@ use cosmic::{
     iced::futures::{self, SinkExt, StreamExt},
     iced::{self, Subscription, stream},
 };
-use jiff::SignedDuration;
+use jiff_mpris::SignedDuration;
 use mpris2_zbus::{
     enumerator,
     media_player::MediaPlayer,
@@ -17,9 +17,8 @@ use mpris2_zbus::{
 use tokio::join;
 use urlencoding::decode;
 use zbus::{
-    Connection,
+    Connection, Variant,
     names::{BusName, OwnedBusName},
-    zvariant::Value,
 };
 
 #[derive(Clone, Debug)]
@@ -74,7 +73,7 @@ impl PlayerStatus {
         let length = metadata.length();
         let track_id = metadata
             .track_id()
-            .and_then(|path| TrackId::try_from(Value::from(path)).ok());
+            .and_then(|path| TrackId::try_from(Variant::from(path)).ok());
         let art_url = metadata.art_url();
         let icon = metadata
             .art_url()
@@ -174,7 +173,7 @@ struct MprisPlayer {
 impl MprisPlayer {
     async fn new(conn: &Connection, name: OwnedBusName) -> mpris2_zbus::error::Result<Self> {
         let player = mpris2_zbus::bindings::player::PlayerProxy::builder(conn)
-            .destination(name.clone())?
+            .destination(name.clone())
             .uncached_properties(&["Position"])
             .build()
             .await

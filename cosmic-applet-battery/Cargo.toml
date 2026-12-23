@@ -1,13 +1,14 @@
 [package]
 name = "cosmic-applet-battery"
-version = "1.11.0"
+version = "1.12.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
 anyhow.workspace = true
-cosmic-config.workspace = true
 cosmic-applets-config.workspace = true
+cosmic-config.workspace = true
+cosmic-launch = { workspace = true, features = ["systemd", "tokio"] }
 drm = "0.14.1"
 futures.workspace = true
 i18n-embed-fl.workspace = true

@@ -11,16 +11,14 @@ use cosmic::{
     cosmic_theme::Spacing,
     iced::{
         self, Alignment, Length, Subscription,
-        platform_specific::shell::commands::popup::{destroy_popup, get_popup},
         widget::{self, column, row},
         window,
     },
     surface, theme,
-    widget::{Space, button, divider, icon, space, text},
+    widget::{button, divider, icon, space, text},
 };
-use std::sync::LazyLock;
 
-use logind_zbus::{
+use cosmic_login1_zbus::{
     manager::ManagerProxy,
     session::{SessionClass, SessionProxy, SessionType},
     user::UserProxy,
@@ -35,9 +33,6 @@ pub mod session_manager;
 
 use crate::{cosmic_session::CosmicSessionProxy, session_manager::SessionManagerProxy};
 
-static SUBSURFACE_ID: LazyLock<cosmic::widget::Id> =
-    LazyLock::new(|| cosmic::widget::Id::new("subsurface"));
-
 pub fn run() -> cosmic::iced::Result {
     localize::localize();
 
@@ -49,7 +44,6 @@ struct Power {
     icon_name: String,
     popup: Option<window::Id>,
     token_tx: Option<calloop::channel::Sender<TokenRequest>>,
-    subsurface_id: window::Id,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,7 +98,6 @@ impl cosmic::Application for Power {
             Self {
                 core,
                 icon_name: "system-shutdown-symbolic".to_string(),
-                subsurface_id: window::Id::unique(),
                 token_tx: None,
                 popup: Option::default(),
             },
@@ -130,14 +123,13 @@ impl cosmic::Application for Power {
                             let new_id = window::Id::unique();
                             app.popup.replace(new_id);
 
-                            let popup_settings = app.core.applet.get_popup_settings(
+                            app.core.applet.get_popup_settings(
                                 app.core.main_window_id().unwrap(),
                                 new_id,
                                 None,
                                 None,
                                 None,
-                            );
-                            popup_settings
+                            )
                         },
                         None,
                     ));
@@ -198,7 +190,7 @@ impl cosmic::Application for Power {
                         cmd.env("XDG_ACTIVATION_TOKEN", &token);
                         cmd.env("DESKTOP_STARTUP_ID", &token);
                     }
-                    tokio::spawn(cosmic::process::spawn(cmd));
+                    tokio::spawn(cosmic_launch::process::spawn(cmd));
                 }
             },
             Message::Surface(a) => {
@@ -211,8 +203,12 @@ impl cosmic::Application for Power {
     fn view(&self) -> Element<'_, Message> {
         self.core
             .applet
-            .icon_button(&self.icon_name)
-            .on_press_down(Message::TogglePopup)
+            .autosize_window(
+                self.core
+                    .applet
+                    .icon_button(&self.icon_name)
+                    .on_press(Message::TogglePopup),
+            )
             .into()
     }
 
@@ -338,7 +334,7 @@ async fn lock() -> zbus::Result<()> {
     let our_uid = getuid().as_raw() as u32;
     let user_path = manager_proxy.get_user(our_uid).await?;
     let user = UserProxy::builder(&connection)
-        .path(user_path)?
+        .path(user_path)
         .build()
         .await?;
     // Lock all non-TTY sessions of this user
@@ -346,7 +342,7 @@ async fn lock() -> zbus::Result<()> {
     let mut locked_successfully = false;
     for (_, session_path) in sessions {
         let Ok(session) = SessionProxy::builder(&connection)
-            .path(session_path)?
+            .path(session_path)
             .build()
             .await
         else {

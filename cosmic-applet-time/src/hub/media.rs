@@ -6,7 +6,7 @@ use cosmic::{
     theme,
     widget::{button, column, container, icon, image, progress_bar, row, slider, space, text},
 };
-use jiff::SignedDuration;
+use jiff_mpris::SignedDuration;
 use mpris2_zbus::player::{LoopStatus, PlaybackStatus};
 use zbus::names::OwnedBusName;
 
