@@ -221,7 +221,11 @@ struct State {
     player_streams: futures::stream::SelectAll<Box<dyn futures::Stream<Item = ()> + Unpin + Send>>,
 }
 
-fn filter_firefox_players(players: &mut Vec<MprisPlayer>) {
+/// Drops the players that only mirror another one.
+fn filter_duplicate_players(players: &mut Vec<MprisPlayer>) {
+    // playerctld is a proxy for the most recently active player
+    players.retain(|e| e.name() != "org.mpris.MediaPlayer2.playerctld");
+
     if players
         .iter()
         .any(|e| e.name() == "org.mpris.MediaPlayer2.plasma-browser-integration")
@@ -249,7 +253,7 @@ impl State {
                 }
             }
         }
-        filter_firefox_players(&mut players);
+        filter_duplicate_players(&mut players);
 
         // pre-sort by path so that the player list order stays consistent
         players.sort_unstable_by(|a, b| a.name().cmp(b.name()));
@@ -273,7 +277,7 @@ impl State {
             }
         };
         self.players.push(player);
-        filter_firefox_players(&mut self.players);
+        filter_duplicate_players(&mut self.players);
         self.players.sort_by(|a, b| a.name().cmp(b.name()));
         self.update_player_streams().await;
     }
